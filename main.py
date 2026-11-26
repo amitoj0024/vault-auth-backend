@@ -41,9 +41,6 @@ from api.admin import (
     get_runtime_security_settings,
     update_admin_settings,
     get_roles_overview,
-    get_admin_connected_apps,
-    admin_toggle_connected_app,
-    admin_disconnect_connected_app,
     record_audit_log,
 )
 from api.dashboard import (
@@ -53,10 +50,6 @@ from api.dashboard import (
     get_active_sessions_endpoint_data,
     revoke_session,
     revoke_other_sessions,
-    get_connected_applications,
-    disconnect_application,
-    reconnect_application,
-    record_connected_app_signin,
     get_security_checklist,
     calculate_security_score,
     get_user_profile,
@@ -64,15 +57,6 @@ from api.dashboard import (
     record_login_activity,
     create_user_session,
     ensure_default_user_dashboard_data,
-)
-from api.webauthn_service import (
-    get_passkey_registration_options,
-    verify_and_save_passkey_registration,
-    get_passkey_authentication_options,
-    verify_passkey_authentication,
-    get_user_passkeys,
-    delete_user_passkey,
-    rename_user_passkey,
 )
 from api.password_reset import (
     request_password_reset,
@@ -381,19 +365,13 @@ def login():
         s_token = session_token(raw_token, expiration_seconds=timeout_seconds)
         session["token"] = s_token
 
-        # Record successful session, connected app usage & activity for dashboard
+        # Record successful session and activity for dashboard
         try:
             if uid:
                 user_ctx = {"username": user, "uid": uid, "email": email_val}
                 record_login_activity(uid, request, status="Success")
                 create_user_session(uid, s_token, request)
                 ensure_default_user_dashboard_data(uid, user_ctx)
-                record_connected_app_signin(
-                    uid,
-                    user_ctx,
-                    req=request,
-                    client_app=data.get("client_app") or data.get("app_key"),
-                )
         except Exception as e:
             safe_print(f"Session tracking notice: {e}")
 
@@ -717,18 +695,12 @@ def verify_otp_endpoint():
         s_token = session_token(raw_token, expiration_seconds=timeout_seconds)
         session["token"] = s_token
 
-        # Record verified OTP session, connected app usage & activity for dashboard
+        # Record verified OTP session and activity for dashboard
         try:
             if uid:
                 record_login_activity(uid, request, status="Success")
                 create_user_session(uid, s_token, request)
                 ensure_default_user_dashboard_data(uid, user)
-                record_connected_app_signin(
-                    uid,
-                    user,
-                    req=request,
-                    client_app=data.get("client_app") or data.get("app_key"),
-                )
         except Exception as e:
             safe_print(f"OTP session tracking notice: {e}")
 
@@ -1070,62 +1042,6 @@ def admin_revoke_user_sessions(target_uid):
         return jsonify({"message": f"Error: {e}"}), 500
 
 
-@app.route("/api/admin/connected-apps", methods=["GET"])
-@require_auth
-@require_admin
-def admin_list_connected_apps():
-    """Admin: live workspace connected applications with user counts, emails, and activity."""
-    try:
-        data = get_admin_connected_apps()
-        return jsonify(data), 200
-    except Exception as e:
-        return jsonify({"message": f"Error: {e}"}), 500
-
-
-@app.route("/api/admin/connected-apps/<string:app_key>/toggle", methods=["POST"])
-@require_auth
-@require_admin
-def admin_toggle_app(app_key):
-    """Admin: toggle a connected application active/inactive across workspace."""
-    try:
-        payload = request.get_json(silent=True) or {}
-        desired = payload.get("is_active") if "is_active" in payload else None
-        target_uid = payload.get("uid")
-        success, msg, new_state = admin_toggle_connected_app(app_key, is_active=desired, target_uid=target_uid)
-        if success:
-            action = "ADMIN_APP_ENABLED" if new_state else "ADMIN_APP_DISABLED"
-            record_audit_log(
-                action,
-                actor_uid=g.user["uid"],
-                actor_username=g.user.get("username"),
-                details=f"app_key={app_key} is_active={new_state}",
-                ip_address=get_client_ip(request),
-            )
-        return jsonify({"success": success, "message": msg, "is_active": new_state}), 200 if success else 404
-    except Exception as e:
-        return jsonify({"message": f"Error: {e}"}), 500
-
-
-@app.route("/api/admin/connected-apps/<string:app_key>", methods=["DELETE"])
-@require_auth
-@require_admin
-def admin_remove_connected_app(app_key):
-    """Admin: disconnect/disable all active user grants for a connected application."""
-    try:
-        success, msg, new_state = admin_disconnect_connected_app(app_key)
-        if success:
-            record_audit_log(
-                "ADMIN_APP_DISCONNECTED",
-                actor_uid=g.user["uid"],
-                actor_username=g.user.get("username"),
-                details=f"app_key={app_key}",
-                ip_address=get_client_ip(request),
-            )
-        return jsonify({"success": success, "message": msg, "is_active": new_state}), 200 if success else 404
-    except Exception as e:
-        return jsonify({"message": f"Error: {e}"}), 500
-
-
 @app.route("/api/admin/login-activity", methods=["GET"])
 @require_auth
 @require_admin
@@ -1352,48 +1268,6 @@ def revoke_others():
         return jsonify({"message": f"Error revoking sessions: {e}"}), 500
 
 
-@app.route("/api/connected-apps", methods=["GET"])
-@require_auth
-def list_connected_apps():
-    try:
-        ensure_default_user_dashboard_data(g.user["uid"], g.user)
-        include_inactive = request.args.get("include_inactive", "").lower() in ("true", "1", "yes")
-        if include_inactive:
-            apps = get_connected_applications(g.user["uid"], include_inactive=True)
-        else:
-            apps = get_connected_applications(g.user["uid"])
-        return jsonify(apps), 200
-    except Exception as e:
-        safe_print(f"Connected apps error: {e}")
-        return jsonify({"message": f"Error retrieving connected apps: {e}"}), 500
-
-
-@app.route("/api/connected-apps/<int:app_id>", methods=["DELETE"])
-@require_auth
-def delete_connected_app(app_id):
-    try:
-        success, msg = disconnect_application(g.user["uid"], app_id)
-        if success:
-            return jsonify({"success": True, "message": msg}), 200
-        return jsonify({"success": False, "message": msg}), 404
-    except Exception as e:
-        safe_print(f"Disconnect app error: {e}")
-        return jsonify({"message": f"Error disconnecting app: {e}"}), 500
-
-
-@app.route("/api/connected-apps/<int:app_id>/reconnect", methods=["POST"])
-@require_auth
-def reconnect_connected_app(app_id):
-    try:
-        success, msg = reconnect_application(g.user["uid"], app_id)
-        if success:
-            return jsonify({"success": True, "message": msg}), 200
-        return jsonify({"success": False, "message": msg}), 404
-    except Exception as e:
-        safe_print(f"Reconnect app error: {e}")
-        return jsonify({"message": f"Error reconnecting app: {e}"}), 500
-
-
 @app.route("/api/security/checklist", methods=["GET"])
 @require_auth
 def security_checklist():
@@ -1445,217 +1319,18 @@ def user_profile():
         return jsonify({"message": f"Error retrieving profile: {e}"}), 500
 
 
-# ─── WebAuthn / FIDO2 Passkey Endpoints ──────────────────────────────────────
-
-@app.route("/api/webauthn/register/options", methods=["POST"])
-@app.route("/api/passkeys/register/options", methods=["POST"])
-@require_auth
-def webauthn_register_options():
-    """Generate registration challenge and credential creation options for authenticated user."""
-    try:
-        ensure_default_user_dashboard_data(g.user["uid"], g.user)
-        options = get_passkey_registration_options(g.user)
-        return jsonify(options), 200
-    except Exception as e:
-        safe_print(f"WebAuthn register options error: {e}")
-        return jsonify({"message": f"Failed to generate passkey options: {e}"}), 500
-
-
-@app.route("/api/webauthn/register/verify", methods=["POST"])
-@app.route("/api/passkeys/register/verify", methods=["POST"])
-@require_auth
-def webauthn_register_verify():
-    """Verify and persist newly registered passkey credential."""
-    try:
-        ensure_default_user_dashboard_data(g.user["uid"], g.user)
-        data = request.get_json() if request.is_json else {}
-        if not data:
-            return jsonify({"message": "Invalid or missing WebAuthn registration payload"}), 400
-
-        # Support both wrapped { credential: {...}, deviceName: ... } and direct credential object
-        if "credential" in data and isinstance(data["credential"], dict):
-            credential_payload = data["credential"]
-            device_name = data.get("deviceName") or data.get("device_name")
-        else:
-            credential_payload = data
-            device_name = data.get("deviceName") or data.get("device_name")
-
-        client_ip = get_client_ip(request)
-        success, msg, cred_info = verify_and_save_passkey_registration(
-            user=g.user,
-            credential_payload=credential_payload,
-            device_name=device_name,
-            client_ip=client_ip
-        )
-
-        if not success:
-            return jsonify({"success": False, "message": msg}), 400
-
-        return jsonify({
-            "success": True,
-            "message": msg,
-            "credential": cred_info
-        }), 200
-    except Exception as e:
-        safe_print(f"WebAuthn register verify error: {e}")
-        return jsonify({"success": False, "message": f"Server error verifying passkey: {e}"}), 500
-
-
-@app.route("/api/webauthn/login/options", methods=["POST"])
-@app.route("/api/passkeys/login/options", methods=["POST"])
-@rate_limit(max_requests=30, window_seconds=60, key_prefix="webauthn_login_options")
-def webauthn_login_options():
-    """Generate authentication options for Passkey login."""
-    try:
-        data = request.get_json(silent=True) or {}
-        identifier = (
-            data.get("identifier")
-            or data.get("username")
-            or data.get("email")
-            or request.args.get("identifier")
-            or request.args.get("username")
-        )
-        options = get_passkey_authentication_options(identifier=identifier)
-        return jsonify(options), 200
-    except Exception as e:
-        safe_print(f"WebAuthn login options error: {e}")
-        return jsonify({"message": f"Failed to generate login options: {e}"}), 500
-
-
-@app.route("/api/webauthn/login/verify", methods=["POST"])
-@app.route("/api/passkeys/login/verify", methods=["POST"])
-@rate_limit(max_requests=15, window_seconds=60, key_prefix="webauthn_login_verify")
-def webauthn_login_verify():
-    """Verify passkey assertion response and issue authenticated session."""
-    try:
-        data = request.get_json() if request.is_json else {}
-        if not data:
-            return jsonify({"message": "Invalid or missing WebAuthn login payload"}), 400
-
-        credential_payload = data.get("credential") if ("credential" in data and isinstance(data["credential"], dict)) else data
-        client_ip = get_client_ip(request)
-
-        success, msg, user = verify_passkey_authentication(
-            credential_payload=credential_payload,
-            client_ip=client_ip
-        )
-
-        if not success or not user:
-            return jsonify({"success": False, "message": msg}), 401
-
-        uid = user.get("uid")
-        username = user.get("username")
-        user_role = get_user_role(uid)
-
-        runtime_cfg = {} if app.config.get("TESTING") else get_runtime_security_settings()
-        timeout_seconds = runtime_cfg.get("session_timeout") or int(os.getenv("TOKEN_EXPIRATION", "3600") or 3600)
-
-        token_res = generate_token({"username": username, "uid": uid, "role": user_role})
-        raw_token = token_res[0] if isinstance(token_res, tuple) else token_res
-        s_token = session_token(raw_token, expiration_seconds=timeout_seconds)
-        session["token"] = s_token
-
-        # Create session tracking, connected app usage, and login activity records
-        try:
-            record_login_activity(uid, request, status="Success")
-            create_user_session(uid, s_token, request)
-            ensure_default_user_dashboard_data(uid, user)
-            record_connected_app_signin(
-                uid,
-                user,
-                req=request,
-                client_app=data.get("client_app") or data.get("app_key"),
-            )
-        except Exception as e:
-            safe_print(f"WebAuthn session tracking warning: {e}")
-
-        response = jsonify({
-            "success": True,
-            "message": "Passkey authentication successful",
-            "token": s_token,
-            "user": {
-                "uid": uid,
-                "username": username,
-                "email": user.get("email"),
-                "role": user_role,
-                "fullName": user.get("full_name") or username,
-            }
-        })
-        response.set_cookie(
-            "token",
-            s_token,
-            httponly=True,
-            samesite="Lax",
-            max_age=int(timeout_seconds)
-        )
-        return response, 200
-
-    except Exception as e:
-        safe_print(f"WebAuthn login verify error: {e}")
-        return jsonify({"success": False, "message": f"Authentication failed: {e}"}), 500
-
-
-@app.route("/api/webauthn/credentials", methods=["GET"])
-@app.route("/api/passkeys", methods=["GET"])
-@require_auth
-def webauthn_get_credentials():
-    """Retrieve all registered passkeys for the authenticated user."""
-    try:
-        credentials = get_user_passkeys(g.user["uid"])
-        return jsonify({"credentials": credentials}), 200
-    except Exception as e:
-        safe_print(f"WebAuthn get credentials error: {e}")
-        return jsonify({"message": f"Error retrieving passkeys: {e}"}), 500
-
-
-@app.route("/api/webauthn/credentials/<int:cred_id>", methods=["DELETE"])
-@app.route("/api/passkeys/<int:cred_id>", methods=["DELETE"])
-@require_auth
-def webauthn_delete_credential(cred_id):
-    """Delete a registered passkey credential belonging to the authenticated user."""
-    try:
-        client_ip = get_client_ip(request)
-        success, msg = delete_user_passkey(g.user["uid"], cred_id, client_ip)
-        if not success:
-            return jsonify({"success": False, "message": msg}), 400
-        return jsonify({"success": True, "message": msg}), 200
-    except Exception as e:
-        safe_print(f"WebAuthn delete credential error: {e}")
-        return jsonify({"success": False, "message": f"Error deleting passkey: {e}"}), 500
-
-
-@app.route("/api/webauthn/credentials/<int:cred_id>", methods=["PATCH"])
-@app.route("/api/passkeys/<int:cred_id>", methods=["PATCH"])
-@require_auth
-def webauthn_rename_credential(cred_id):
-    """Rename a registered passkey credential belonging to the authenticated user."""
-    try:
-        data = request.get_json(silent=True) or {}
-        new_name = (data.get("deviceName") or data.get("device_name") or data.get("name") or "").strip()
-        if not new_name:
-            return jsonify({"success": False, "message": "New passkey name is required."}), 400
-        client_ip = get_client_ip(request)
-        success, msg = rename_user_passkey(g.user["uid"], cred_id, new_name, client_ip)
-        if not success:
-            return jsonify({"success": False, "message": msg}), 400
-        return jsonify({"success": True, "message": msg}), 200
-    except Exception as e:
-        safe_print(f"WebAuthn rename credential error: {e}")
-        return jsonify({"success": False, "message": f"Error renaming passkey: {e}"}), 500
-
-
 def init_app_database():
     """Ensure database tables and columns are initialized across standalone and WSGI runtimes."""
     try:
         from api.init import db_init
         from api.dashboard_db import init_dashboard_db
         from api.admin_db import init_admin_db
-        from api.webauthn_db import init_webauthn_db
+        from api.legacy_cleanup import drop_legacy_sso_tables
         db_init()
         init_dashboard_db()
         init_admin_db()
-        init_webauthn_db()
         init_reset_db()
+        drop_legacy_sso_tables()
     except Exception as e:
         safe_print(f"Database init warning: {e}")
 

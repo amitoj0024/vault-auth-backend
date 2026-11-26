@@ -1,6 +1,5 @@
 """Business logic and service layer for VaultAuth End User Dashboard."""
 
-import json
 import uuid
 import os
 import time
@@ -8,50 +7,6 @@ from datetime import datetime, timedelta, timezone
 from api.db import execute_query
 from api.utils import safe_print
 from api.auth_middleware import parse_client_device
-
-
-DEFAULT_CONNECTED_APPS = [
-    {
-        "app_key": "google",
-        "app_name": "Google Workspace",
-        "app_desc": "Email, Calendar, Drive",
-        "logo_char": "G",
-        "logo_bg": "#4285F4",
-        "permissions": ["Read email", "Calendar access", "Drive read"],
-    },
-    {
-        "app_key": "slack",
-        "app_name": "Slack",
-        "app_desc": "Team messaging",
-        "logo_char": "S",
-        "logo_bg": "#5865F2",
-        "permissions": ["Send messages", "Read channels"],
-    },
-    {
-        "app_key": "jira",
-        "app_name": "Jira",
-        "app_desc": "Project management",
-        "logo_char": "J",
-        "logo_bg": "#0052CC",
-        "permissions": ["Read issues", "Create issues", "Assign"],
-    },
-    {
-        "app_key": "aws",
-        "app_name": "AWS Console",
-        "app_desc": "Cloud infrastructure",
-        "logo_char": "A",
-        "logo_bg": "#FF9900",
-        "permissions": ["Read-only", "IAM view"],
-    },
-    {
-        "app_key": "github",
-        "app_name": "GitHub",
-        "app_desc": "Code repositories",
-        "logo_char": "G",
-        "logo_bg": "#171515",
-        "permissions": ["Repo read", "Repo write", "Webhooks"],
-    },
-]
 
 
 def _to_local_datetime(dt):
@@ -145,90 +100,7 @@ def ensure_default_user_dashboard_data(uid, user=None):
             ON CONFLICT (uid) DO NOTHING
         """, (uid, recovery))
 
-    # 2. Connected Apps are recorded strictly on real SSO/app sign-ins via record_connected_app_signin()
     return True
-
-
-def _resolve_client_app_metadata(client_app=None, req=None):
-    """Resolve client application metadata from explicit payload, query/headers, or portal origin."""
-    raw = (client_app or "").strip() if client_app else ""
-    if not raw and req is not None:
-        raw = (
-            req.headers.get("X-Client-App")
-            or (req.args.get("app") if hasattr(req, "args") else None)
-            or (req.args.get("client_app") if hasattr(req, "args") else None)
-            or ""
-        ).strip()
-
-    key = raw.lower().replace(" ", "_") if raw else "vaultauth"
-    known_map = {a["app_key"]: a for a in DEFAULT_CONNECTED_APPS}
-    if key in known_map:
-        return known_map[key]
-
-    if not raw or key in ("vaultauth", "vaultauth_sso", "sso", "portal", "admin"):
-        is_admin_ref = bool(req and "/admin" in str(req.headers.get("Referer", "")))
-        return {
-            "app_key": "vaultauth",
-            "app_name": "VaultAuth SSO Portal" if not is_admin_ref else "VaultAuth SSO",
-            "app_desc": "Primary SSO & identity workspace",
-            "logo_char": "V",
-            "logo_bg": "#2563eb",
-            "permissions": ["Single Sign-On", "Profile access", "Session management"],
-        }
-
-    display = raw[:100]
-    return {
-        "app_key": key[:50],
-        "app_name": display,
-        "app_desc": "Connected SSO application",
-        "logo_char": display[:1].upper() or "A",
-        "logo_bg": "#4f46e5",
-        "permissions": ["Single Sign-On", "Profile access"],
-    }
-
-
-def record_connected_app_signin(uid, user=None, req=None, client_app=None):
-    """Update live connected application usage whenever a user signs in with their email."""
-    if not uid:
-        return
-    try:
-        meta = _resolve_client_app_metadata(client_app=client_app, req=req)
-        app_key = meta["app_key"]
-        existing = execute_query(
-            "SELECT id, is_active FROM connected_apps WHERE uid = %s AND app_key = %s ORDER BY id ASC LIMIT 1",
-            (uid, app_key),
-        )
-        if isinstance(existing, list) and existing:
-            row = existing[0]
-            if client_app or app_key == "vaultauth":
-                execute_query(
-                    "UPDATE connected_apps SET is_active = TRUE, last_used_at = NOW(), login_count = COALESCE(login_count, 0) + 1 WHERE id = %s",
-                    (row["id"],),
-                )
-            elif row.get("is_active"):
-                execute_query(
-                    "UPDATE connected_apps SET last_used_at = NOW(), login_count = COALESCE(login_count, 0) + 1 WHERE id = %s",
-                    (row["id"],),
-                )
-        else:
-            execute_query(
-                """
-                INSERT INTO connected_apps (
-                    uid, app_key, app_name, app_desc, logo_char, logo_bg, permissions, connected_at, last_used_at, login_count, is_active
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW(), NOW(), 1, TRUE)
-                """,
-                (
-                    uid,
-                    app_key,
-                    meta["app_name"],
-                    meta["app_desc"],
-                    meta["logo_char"],
-                    meta["logo_bg"],
-                    json.dumps(meta["permissions"]),
-                ),
-            )
-    except Exception as e:
-        safe_print(f"Connected app sign-in tracking notice: {e}")
 
 
 def record_login_activity(uid, req, status="Success"):
@@ -552,13 +424,6 @@ def get_dashboard_overview(uid, current_token=None):
     valid_sessions = get_valid_active_sessions(uid, current_token)
     active_sessions_count = len(valid_sessions)
 
-    # Connected apps count
-    apps_rows = execute_query(
-        "SELECT COUNT(*) as cnt FROM connected_apps WHERE uid = %s AND is_active = TRUE",
-        (uid,)
-    )
-    connected_apps_count = apps_rows[0].get("cnt", 0) if (isinstance(apps_rows, list) and len(apps_rows) > 0 and isinstance(apps_rows[0], dict)) else 0
-
     # Security score
     sec_info = calculate_security_score(uid)
 
@@ -575,11 +440,6 @@ def get_dashboard_overview(uid, current_token=None):
             "description": sec_info["description"],
             "status": sec_info["status"],
             "badge": sec_info["badge"]
-        },
-        "connected_apps": {
-            "count": connected_apps_count,
-            "label": f"{connected_apps_count} app" if connected_apps_count == 1 else f"{connected_apps_count} apps",
-            "description": "Across your approved workspace"
         },
         "system_status": {
             "status": sec_info["status"],
@@ -666,88 +526,6 @@ def revoke_other_sessions(uid, current_token):
         res = execute_query(fallback_query, (uid, current_token))
     count = len(res) if isinstance(res, list) else 0
     return True, f"Revoked {count} other session(s)"
-
-
-def get_connected_applications(uid, include_inactive=False):
-    """Retrieve connected third-party applications for the user."""
-    status_clause = "" if include_inactive else "AND is_active = TRUE"
-    query = f"""
-    SELECT id, app_key, app_name, app_desc, logo_char, logo_bg, permissions,
-           connected_at, last_used_at, COALESCE(login_count, 1) as login_count, is_active
-    FROM connected_apps
-    WHERE uid = %s {status_clause}
-    ORDER BY COALESCE(last_used_at, connected_at) DESC, id ASC
-    """
-    rows = execute_query(query, (uid,))
-    if isinstance(rows, str) and rows.startswith("Error:"):
-        fallback_query = f"""
-        SELECT id, app_key, app_name, app_desc, logo_char, logo_bg, permissions, connected_at, is_active
-        FROM connected_apps
-        WHERE uid = %s {status_clause}
-        ORDER BY id ASC
-        """
-        rows = execute_query(fallback_query, (uid,))
-
-    results = []
-
-    if isinstance(rows, list):
-        for r in rows:
-            raw_perms = r.get("permissions")
-            try:
-                perms = json.loads(raw_perms) if isinstance(raw_perms, str) else raw_perms
-            except Exception:
-                perms = [raw_perms]
-
-            last_used = r.get("last_used_at") or r.get("connected_at")
-            is_act = bool(r.get("is_active", True))
-            results.append({
-                "id": r["id"],
-                "app_key": r["app_key"],
-                "app_name": r["app_name"],
-                "name": r["app_name"],
-                "app_desc": r["app_desc"],
-                "desc": r["app_desc"],
-                "logo_char": r["logo_char"],
-                "logo": r["logo_char"],
-                "logo_bg": r["logo_bg"],
-                "permissions": perms if isinstance(perms, list) else [],
-                "connected_date": format_relative_timestamp(r.get("connected_at")),
-                "connectedDate": format_relative_timestamp(r.get("connected_at")),
-                "last_used_at": format_relative_timestamp(last_used),
-                "login_count": r.get("login_count", 1),
-                "is_active": is_act,
-                "status": "Active" if is_act else "Disconnected",
-            })
-
-    return results
-
-
-def disconnect_application(uid, app_id):
-    """Disconnect/revoke an application's access."""
-    query = """
-    UPDATE connected_apps
-    SET is_active = FALSE
-    WHERE uid = %s AND id = %s
-    RETURNING id
-    """
-    res = execute_query(query, (uid, app_id))
-    if isinstance(res, list) and len(res) > 0:
-        return True, "Application access revoked"
-    return False, "Application not found or already revoked"
-
-
-def reconnect_application(uid, app_id):
-    """Re-enable a previously disconnected application for the authenticated user."""
-    query = """
-    UPDATE connected_apps
-    SET is_active = TRUE, last_used_at = NOW(), login_count = COALESCE(login_count, 0) + 1
-    WHERE uid = %s AND id = %s
-    RETURNING id, app_name
-    """
-    res = execute_query(query, (uid, app_id))
-    if isinstance(res, list) and len(res) > 0:
-        return True, f"Reconnected {res[0].get('app_name', 'application')}"
-    return False, "Application not found"
 
 
 def get_security_checklist(uid):

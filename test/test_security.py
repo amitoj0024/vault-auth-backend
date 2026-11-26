@@ -143,7 +143,7 @@ class TestRouteProtection:
         endpoints = [
             "/api/dashboard/overview",
             "/api/sessions",
-            "/api/connected-apps",
+            "/api/dashboard/login-activity",
             "/api/security/checklist",
             "/api/security/score",
             "/api/user/profile",

@@ -61,7 +61,7 @@ VaultAuth SSO is an Identity and Access Management (IAM) prototype built on Pyth
 - **Session Tracking:** Active sessions stored in `active_sessions` with device fingerprinting, IP masking, and timestamp tracking.
 - **Revocation Enforcement:** Inactive or revoked sessions (`is_active = FALSE`) are rejected immediately by authentication middleware, preventing token reuse after revocation.
 - **Authoritative Invalidation on Logout:** `/api/logout` sets `is_active = FALSE` on the session in the database, invalidating the token across all dashboard requests.
-- **IDOR Protection:** Session revocation (`DELETE /api/sessions/<id>`) and app disconnection (`DELETE /api/connected-apps/<id>`) verify user ownership (`WHERE uid = %s`), preventing cross-user manipulation.
+- **IDOR Protection:** Session revocation (`DELETE /api/sessions/<id>`) verifies user ownership (`WHERE uid = %s`), preventing cross-user manipulation.
 
 ### C. OTP (2FA) Security
 - **Cryptographic Generation:** Generated via Python's `secrets` module (`secrets.randbelow(900000) + 100000`) for high-entropy 6-digit codes.
@@ -127,13 +127,11 @@ VaultAuth SSO is an Identity and Access Management (IAM) prototype built on Pyth
 ### Protected User Dashboard Endpoints (`@require_auth`)
 | Method | Endpoint | Description |
 |---|---|---|
-| `GET` | `/api/dashboard/overview` | Dynamic statistics (sessions, score, apps) |
+| `GET` | `/api/dashboard/overview` | Dynamic statistics (sessions, security score) |
 | `GET` | `/api/dashboard/login-activity` | Filtered login activity audit logs |
 | `GET` | `/api/sessions` | List all active device sessions |
 | `DELETE` | `/api/sessions/<session_id>` | Revoke a specific active session |
 | `POST` | `/api/sessions/revoke-others` | Revoke all sessions except current |
-| `GET` | `/api/connected-apps` | List approved third-party workspace apps |
-| `DELETE` | `/api/connected-apps/<app_id>` | Disconnect third-party application |
 | `GET` | `/api/security/checklist` | MFA, recovery email, password strength check |
 | `GET` | `/api/security/score` | Dynamic 0-100 account security rating |
 | `PUT` | `/api/security/settings` | Update security & recovery settings |

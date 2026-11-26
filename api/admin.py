@@ -1,6 +1,5 @@
 """Service layer for VaultAuth Admin Dashboard."""
 
-import json
 import os
 from datetime import datetime, timedelta, timezone
 from api.db import execute_query
@@ -98,8 +97,6 @@ def get_admin_dashboard_stats():
         except Exception:
             suspicious = 0
 
-        # Live workspace connected applications summary
-        apps_summary = get_admin_connected_apps().get("summary", {})
         sec_cfg = get_runtime_security_settings()
         mfa_req = bool(sec_cfg.get("mfa_required"))
         min_pwd = int(sec_cfg.get("password_min_length", 8) or 8)
@@ -124,11 +121,6 @@ def get_admin_dashboard_stats():
             "active_session_users": active_session_users,
             "failed_logins_24h": failed_logins,
             "suspicious_activities_24h": suspicious,
-            "connected_apps_total": apps_summary.get("total_apps", 0),
-            "connected_apps_active": apps_summary.get("active_apps", 0),
-            "connected_apps_inactive": apps_summary.get("inactive_apps", 0),
-            "connected_grants_active": apps_summary.get("total_active_grants", 0),
-            "connected_grants_inactive": apps_summary.get("total_inactive_grants", 0),
             "security_score": security_score,
         }
     except Exception as e:
@@ -136,9 +128,7 @@ def get_admin_dashboard_stats():
         return {
             "total_users": 0, "new_users_today": 0, "active_users": 0, "administrators": 0,
             "active_sessions": 0, "active_session_users": 0,
-            "failed_logins_24h": 0, "suspicious_activities_24h": 0,
-            "connected_apps_total": 0, "connected_apps_active": 0, "connected_apps_inactive": 0,
-            "connected_grants_active": 0, "connected_grants_inactive": 0, "security_score": 85,
+            "failed_logins_24h": 0, "suspicious_activities_24h": 0, "security_score": 85,
         }
 
 
@@ -868,178 +858,3 @@ def get_roles_overview():
     except Exception as e:
         safe_print(f"Roles overview error: {e}")
         return {"roles": [], "permissions": []}
-
-
-def get_admin_connected_apps():
-    """Aggregate live workspace connected applications and real user accounts from Postgres."""
-    try:
-        test_filter = f"WHERE {_real_user_sql_condition('u')}"
-        query = f"""
-        SELECT ca.id, ca.uid, u.email, u.username, u.full_name, ca.app_key, ca.app_name, ca.app_desc,
-               ca.logo_char, ca.logo_bg, ca.permissions, ca.connected_at,
-               COALESCE(ca.last_used_at, ca.connected_at) AS last_used,
-               COALESCE(ca.login_count, 1) AS login_count,
-               ca.is_active
-        FROM connected_apps ca
-        JOIN users u ON ca.uid = u.uid
-        {test_filter}
-        ORDER BY COALESCE(ca.last_used_at, ca.connected_at) DESC, ca.id DESC
-        """
-        rows = execute_query(query)
-        if isinstance(rows, str) and rows.startswith("Error:"):
-            fallback_query = f"""
-            SELECT ca.id, ca.uid, u.email, u.username, u.full_name, ca.app_key, ca.app_name, ca.app_desc,
-                   ca.logo_char, ca.logo_bg, ca.permissions, ca.connected_at,
-                   ca.connected_at AS last_used, 1 AS login_count, ca.is_active
-            FROM connected_apps ca
-            JOIN users u ON ca.uid = u.uid
-            {test_filter}
-            ORDER BY ca.connected_at DESC, ca.id DESC
-            """
-            rows = execute_query(fallback_query)
-
-        grouped = {}
-        total_active_grants = 0
-        total_inactive_grants = 0
-
-        if isinstance(rows, list):
-            for r in rows:
-                app_key = (r.get("app_key") or r.get("app_name") or f"app_{r['id']}").lower()
-                raw_perms = r.get("permissions")
-                try:
-                    perms = json.loads(raw_perms) if isinstance(raw_perms, str) else raw_perms
-                except Exception:
-                    perms = [raw_perms] if raw_perms else []
-
-                is_act = bool(r.get("is_active", True))
-                if is_act:
-                    total_active_grants += 1
-                else:
-                    total_inactive_grants += 1
-
-                if app_key not in grouped:
-                    grouped[app_key] = {
-                        "id": app_key,
-                        "row_id": r["id"],
-                        "app_key": app_key,
-                        "name": r.get("app_name") or app_key,
-                        "app_name": r.get("app_name") or app_key,
-                        "desc": r.get("app_desc") or "Enterprise SSO Client",
-                        "app_desc": r.get("app_desc") or "Enterprise SSO Client",
-                        "logo": r.get("logo_char") or (r.get("app_name") or "A")[:1].upper(),
-                        "logo_char": r.get("logo_char") or (r.get("app_name") or "A")[:1].upper(),
-                        "logo_bg": r.get("logo_bg") or "#2563eb",
-                        "permissions": perms if isinstance(perms, list) else [],
-                        "active_users_count": 0,
-                        "inactive_users_count": 0,
-                        "total_logins": 0,
-                        "connected_users": [],
-                        "seen_uids": set(),
-                        "latest_dt": r.get("last_used") or r.get("connected_at"),
-                    }
-
-                entry = grouped[app_key]
-                entry["total_logins"] += int(r.get("login_count") or 1)
-                if is_act:
-                    entry["active_users_count"] += 1
-                else:
-                    entry["inactive_users_count"] += 1
-
-                uid = r["uid"]
-                if uid not in entry["seen_uids"]:
-                    entry["seen_uids"].add(uid)
-                    entry["connected_users"].append({
-                        "uid": uid,
-                        "email": r.get("email"),
-                        "username": r.get("username"),
-                        "full_name": r.get("full_name") or r.get("username"),
-                        "is_active": is_act,
-                        "login_count": int(r.get("login_count") or 1),
-                        "last_used_at": format_relative_timestamp(r.get("last_used") or r.get("connected_at")),
-                    })
-
-        apps_list = []
-        active_apps = 0
-        inactive_apps = 0
-        for entry in grouped.values():
-            entry.pop("seen_uids", None)
-            latest_dt = entry.pop("latest_dt", None)
-            is_enabled = entry["active_users_count"] > 0
-            if is_enabled:
-                active_apps += 1
-            else:
-                inactive_apps += 1
-
-            formatted_recent = format_relative_timestamp(latest_dt)
-            entry["is_active"] = is_enabled
-            entry["status"] = "Active" if is_enabled else "Inactive"
-            entry["connectedDate"] = formatted_recent
-            entry["connected_date"] = formatted_recent
-            entry["last_used_at"] = formatted_recent
-            entry["connected_emails"] = [u["email"] for u in entry["connected_users"] if u.get("email") and u.get("is_active")]
-            apps_list.append(entry)
-
-        return {
-            "apps": apps_list,
-            "summary": {
-                "total_apps": len(apps_list),
-                "active_apps": active_apps,
-                "inactive_apps": inactive_apps,
-                "total_active_grants": total_active_grants,
-                "total_inactive_grants": total_inactive_grants,
-            },
-        }
-    except Exception as e:
-        safe_print(f"Admin connected apps error: {e}")
-        return {
-            "apps": [],
-            "summary": {
-                "total_apps": 0,
-                "active_apps": 0,
-                "inactive_apps": 0,
-                "total_active_grants": 0,
-                "total_inactive_grants": 0,
-            },
-        }
-
-
-def admin_toggle_connected_app(app_key, is_active=None, target_uid=None):
-    """Enable or disable a connected SSO application across the workspace (or for a specific user)."""
-    clean_key = str(app_key or "").strip().lower()
-    if not clean_key:
-        return False, "Application key is required", None
-
-    try:
-        where_clause = "WHERE LOWER(app_key) = %s"
-        params = [clean_key]
-        if target_uid is not None:
-            where_clause += " AND uid = %s"
-            params.append(int(target_uid))
-
-        existing = execute_query(
-            f"SELECT id, is_active FROM connected_apps {where_clause}",
-            tuple(params),
-        )
-        if not isinstance(existing, list) or len(existing) == 0:
-            return False, "Connected application not found", None
-
-        if is_active is None:
-            any_active = any(bool(row.get("is_active")) for row in existing)
-            new_state = not any_active
-        else:
-            new_state = bool(is_active)
-
-        update_params = [new_state] + params
-        execute_query(
-            f"UPDATE connected_apps SET is_active = %s WHERE id IN (SELECT id FROM connected_apps {where_clause})",
-            tuple(update_params),
-        )
-        return True, f"Application '{clean_key}' {'enabled' if new_state else 'disabled'}", new_state
-    except Exception as e:
-        safe_print(f"Toggle connected app error: {e}")
-        return False, str(e), None
-
-
-def admin_disconnect_connected_app(app_key):
-    """Disable/revoke all grants for an application across the workspace."""
-    return admin_toggle_connected_app(app_key, is_active=False)

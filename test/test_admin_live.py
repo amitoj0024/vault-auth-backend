@@ -1,4 +1,4 @@
-"""Unit tests for live admin metrics, active sessions, and connected applications tracking."""
+"""Unit tests for live admin metrics and active session tracking."""
 
 from datetime import datetime, timezone
 import pytest
@@ -31,97 +31,6 @@ def admin_headers(monkeypatch):
     monkeypatch.setattr(auth_middleware, "resolve_user_from_token", lambda tok: mock_admin if tok == token else None)
     monkeypatch.setattr("api.rbac.get_user_role", lambda uid: "admin")
     return {"Authorization": f"Bearer {token}"}, token
-
-
-def test_admin_connected_apps_aggregation_live(client, admin_headers, monkeypatch):
-    headers, _ = admin_headers
-    sample_rows = [
-        {
-            "id": 10,
-            "uid": 24,
-            "email": "amy492998@gmail.com",
-            "username": "amy",
-            "app_key": "vaultauth",
-            "app_name": "VaultAuth SSO",
-            "app_desc": "Primary workspace",
-            "logo_char": "V",
-            "logo_bg": "#2563eb",
-            "permissions": '["Single Sign-On"]',
-            "connected_at": datetime.now(timezone.utc).replace(tzinfo=None),
-            "last_used": datetime.now(timezone.utc).replace(tzinfo=None),
-            "login_count": 4,
-            "is_active": True,
-        },
-        {
-            "id": 11,
-            "uid": 5,
-            "email": "amitoj0024@gmail.com",
-            "username": "amitoj",
-            "app_key": "slack",
-            "app_name": "Slack",
-            "app_desc": "Team messaging",
-            "logo_char": "S",
-            "logo_bg": "#5865F2",
-            "permissions": '["Send messages"]',
-            "connected_at": datetime.now(timezone.utc).replace(tzinfo=None),
-            "last_used": datetime.now(timezone.utc).replace(tzinfo=None),
-            "login_count": 1,
-            "is_active": False,
-        },
-    ]
-    queries_seen = []
-
-    def fake_apps_query(q, p=None):
-        queries_seen.append(q)
-        return sample_rows
-
-    monkeypatch.setattr(admin, "execute_query", fake_apps_query)
-
-    res = client.get("/api/admin/connected-apps", headers=headers)
-    assert res.status_code == 200
-    data = res.get_json()
-    assert data["summary"]["total_apps"] == 2
-    assert data["summary"]["active_apps"] == 1
-    assert data["summary"]["inactive_apps"] == 1
-    assert data["summary"]["total_active_grants"] == 1
-    assert data["summary"]["total_inactive_grants"] == 1
-    vault_app = data["apps"][0]
-    assert vault_app["app_key"] == "vaultauth"
-    assert vault_app["total_logins"] == 4
-    assert vault_app["connected_emails"] == ["amy492998@gmail.com"]
-    assert vault_app["connected_users"][0]["full_name"] == "amy"
-    assert any("vaultauth\\.test" in q for q in queries_seen)
-
-
-def test_admin_toggle_connected_app_endpoint(client, admin_headers, monkeypatch):
-    headers, _ = admin_headers
-    monkeypatch.setattr(
-        admin,
-        "execute_query",
-        lambda q, p=None: [{"id": 11, "is_active": True}] if "SELECT" in q else [],
-    )
-    monkeypatch.setattr("main.record_audit_log", lambda *a, **kw: None)
-
-    res = client.post("/api/admin/connected-apps/slack/toggle", headers=headers, json={"is_active": False})
-    assert res.status_code == 200
-    data = res.get_json()
-    assert data["success"] is True
-    assert data["is_active"] is False
-
-
-def test_record_connected_app_signin_updates_same_email_usage(monkeypatch):
-    queries = []
-
-    def fake_query(q, p=None):
-        queries.append((q, p))
-        if "SELECT id, is_active FROM connected_apps" in q:
-            return [{"id": 56, "is_active": True}]
-        return ()
-
-    monkeypatch.setattr(dashboard, "execute_query", fake_query)
-    dashboard.record_connected_app_signin(24, {"uid": 24, "email": "amy492998@gmail.com"})
-
-    assert any("UPDATE connected_apps" in q and "login_count" in q for q, _ in queries)
 
 
 def test_admin_sessions_active_filter_excludes_expired(monkeypatch):
@@ -334,7 +243,6 @@ def test_admin_user_counts_and_directory_exclude_test_users(monkeypatch):
         return [{"cnt": 0, "unique_users": 0}]
 
     monkeypatch.setattr(admin, "cleanup_expired_sessions", lambda: None)
-    monkeypatch.setattr(admin, "get_admin_connected_apps", lambda: {"summary": {}})
     monkeypatch.setattr(admin, "get_runtime_security_settings", lambda: {"mfa_required": False, "password_min_length": 8})
     monkeypatch.setattr(admin, "execute_query", fake_exec)
 
@@ -352,7 +260,7 @@ def test_admin_user_counts_and_directory_exclude_test_users(monkeypatch):
     assert any("vaultauth\\.test" in q for q in roles_queries)
 
 
-def test_ensure_default_dashboard_data_does_not_seed_dummy_apps(monkeypatch):
+def test_ensure_default_dashboard_data_does_not_seed_dummy_security_rows(monkeypatch):
     queries = []
 
     def fake_exec(q, p=None):
@@ -366,4 +274,3 @@ def test_ensure_default_dashboard_data_does_not_seed_dummy_apps(monkeypatch):
     dashboard.ensure_default_user_dashboard_data(99, {"uid": 99, "email": "realuser@gmail.com"})
 
     assert any("INSERT INTO user_security_settings" in q for q in queries)
-    assert not any("INSERT INTO connected_apps" in q for q in queries)

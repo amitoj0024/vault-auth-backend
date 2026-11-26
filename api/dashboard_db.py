@@ -46,24 +46,7 @@ def create_dashboard_tables():
     );
     """
 
-    # 3. Connected Applications
-    connected_apps_table = """
-    CREATE TABLE IF NOT EXISTS connected_apps (
-        id SERIAL PRIMARY KEY,
-        uid INT NOT NULL,
-        app_key VARCHAR(50) NOT NULL,
-        app_name VARCHAR(100) NOT NULL,
-        app_desc VARCHAR(255) NOT NULL,
-        logo_char VARCHAR(5) NOT NULL,
-        logo_bg VARCHAR(20) NOT NULL,
-        permissions TEXT NOT NULL,
-        connected_at TIMESTAMP NOT NULL DEFAULT NOW(),
-        is_active BOOLEAN NOT NULL DEFAULT TRUE,
-        CONSTRAINT fk_app_user FOREIGN KEY (uid) REFERENCES users(uid) ON DELETE CASCADE
-    );
-    """
-
-    # 4. User Security Settings
+    # 3. User Security Settings
     user_security_settings_table = """
     CREATE TABLE IF NOT EXISTS user_security_settings (
         id SERIAL PRIMARY KEY,
@@ -83,21 +66,17 @@ def create_dashboard_tables():
     try:
         execute_query(active_sessions_table)
         execute_query(login_activity_table)
-        execute_query(connected_apps_table)
         execute_query(user_security_settings_table)
-        
-        # Ensure new session & connected-app columns exist for backward compatibility
+
+        # Ensure new session columns exist for backward compatibility
         execute_query("ALTER TABLE active_sessions ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP;")
         execute_query("ALTER TABLE active_sessions ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMP;")
-        execute_query("ALTER TABLE connected_apps ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMP;")
-        execute_query("ALTER TABLE connected_apps ADD COLUMN IF NOT EXISTS login_count INT DEFAULT 1;")
 
         # Create indexes for fast user lookup
         execute_query("CREATE INDEX IF NOT EXISTS idx_sessions_uid ON active_sessions(uid);")
         execute_query("CREATE INDEX IF NOT EXISTS idx_sessions_token ON active_sessions(session_token);")
         execute_query("CREATE INDEX IF NOT EXISTS idx_sessions_active ON active_sessions(uid, is_active);")
         execute_query("CREATE INDEX IF NOT EXISTS idx_activity_uid ON login_activity(uid);")
-        execute_query("CREATE INDEX IF NOT EXISTS idx_apps_uid ON connected_apps(uid);")
         return True
     except Exception as e:
         safe_print(f"Error creating dashboard tables: {e}")

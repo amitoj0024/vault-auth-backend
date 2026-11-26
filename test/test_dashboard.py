@@ -38,7 +38,7 @@ def test_dashboard_unauthenticated(client):
         "/api/dashboard/overview",
         "/api/dashboard/login-activity",
         "/api/sessions",
-        "/api/connected-apps",
+        "/api/dashboard/login-activity",
         "/api/security/checklist",
         "/api/security/score",
         "/api/user/profile",
@@ -57,7 +57,6 @@ def test_dashboard_overview_success(client, auth_headers, monkeypatch):
     monkeypatch.setattr("main.get_dashboard_overview", lambda uid, tok: {
         "active_sessions": {"count": 2, "label": "2 devices", "description": "You're signed in on 2 devices"},
         "security_score": {"score": 92, "max_score": 100, "label": "92 / 100", "description": "Your account is well protected", "status": "ALL SYSTEMS NORMAL", "badge": "GOOD"},
-        "connected_apps": {"count": 5, "label": "5 apps", "description": "Across your approved workspace"},
         "system_status": {"status": "ALL SYSTEMS NORMAL", "all_systems_normal": True}
     })
 
@@ -66,7 +65,6 @@ def test_dashboard_overview_success(client, auth_headers, monkeypatch):
     data = res.get_json()
     assert data["active_sessions"]["count"] == 2
     assert data["security_score"]["score"] == 92
-    assert data["connected_apps"]["count"] == 5
     assert data["system_status"]["all_systems_normal"] is True
 
 
@@ -141,33 +139,18 @@ def test_sessions_list_and_revoke(client, auth_headers, monkeypatch):
     assert "Revoked" in res.get_json()["message"]
 
 
-def test_connected_apps_and_disconnect(client, auth_headers, monkeypatch):
-    """Verify connected apps list and disconnection."""
+def test_connected_apps_endpoints_removed(client, auth_headers):
+    """Connected apps are replaced by the OIDC provider; old endpoints are gone."""
     headers, _ = auth_headers
-    mock_apps = [
-        {
-            "id": 1,
-            "app_key": "google",
-            "app_name": "Google Workspace",
-            "app_desc": "Email, Calendar, Drive",
-            "permissions": ["Read email", "Calendar access"],
-            "status": "Active"
-        }
-    ]
-    monkeypatch.setattr("main.ensure_default_user_dashboard_data", lambda uid, u: None)
-    monkeypatch.setattr("main.get_connected_applications", lambda uid: mock_apps)
-    monkeypatch.setattr("main.disconnect_application", lambda uid, app_id: (True, "Application access revoked") if app_id == 1 else (False, "App not found"))
-
-    res = client.get("/api/connected-apps", headers=headers)
-    assert res.status_code == 200
-    assert len(res.get_json()) == 1
-
-    res = client.delete("/api/connected-apps/1", headers=headers)
-    assert res.status_code == 200
-    assert res.get_json()["success"] is True
-
-    res = client.delete("/api/connected-apps/999", headers=headers)
-    assert res.status_code == 404
+    for method, ep in (
+        ("get", "/api/connected-apps"),
+        ("delete", "/api/connected-apps/1"),
+        ("post", "/api/connected-apps/1/reconnect"),
+        ("get", "/api/admin/connected-apps"),
+        ("post", "/api/admin/connected-apps/slack/toggle"),
+        ("delete", "/api/admin/connected-apps/slack"),
+    ):
+        assert getattr(client, method)(ep, headers=headers).status_code == 404
 
 
 def test_security_checklist_and_score(client, auth_headers, monkeypatch):
