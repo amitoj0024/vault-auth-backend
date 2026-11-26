@@ -1,6 +1,8 @@
-from flask import Flask, request, jsonify, session
+from flask import Flask, request, jsonify, session, redirect
 from flask_cors import CORS
 from datetime import datetime, timezone
+from urllib.parse import urlencode
+import base64
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from opperation import get_users, register, auth_user, create_otp, verify_otp
 from api.token import generate_token, session_token, verify_token
 from api.utils import safe_print
-from api.auth_middleware import require_auth
+from api.auth_middleware import require_auth, get_token_from_request, resolve_user_from_token, parse_client_device
 from api.security import (
     rate_limit,
     validate_password_strength,
@@ -64,6 +66,7 @@ from api.password_reset import (
     complete_password_reset,
 )
 from api.reset_db import init_reset_db
+from api import oidc_service as oidc
 from flask import g
 
 load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
@@ -811,6 +814,265 @@ def logout():
 
 
 # ==============================================================================
+# OpenID Connect Provider (authorization code + PKCE, RS256 ID tokens)
+# ==============================================================================
+
+def _oidc_error(error, description=None, status=400, redirect_uri=None, state=None):
+    """Return an OIDC error, redirecting to a validated client URI when provided."""
+    params = {"error": error}
+    if description:
+        params["error_description"] = description
+    if state:
+        params["state"] = state
+    if redirect_uri:
+        separator = "&" if "?" in redirect_uri else "?"
+        return redirect(f"{redirect_uri}{separator}{urlencode(params)}")
+    return jsonify(params), status
+
+
+def _oidc_request_data():
+    if request.is_json:
+        return request.get_json(silent=True) or {}
+    return request.form.to_dict() if request.form else {}
+
+
+def _oidc_client_from_credentials(data):
+    """Resolve the client_id from the body or HTTP Basic credentials."""
+    client_id = str(data.get("client_id") or "").strip()
+    header = request.headers.get("Authorization", "")
+    if header.lower().startswith("basic "):
+        try:
+            decoded = base64.b64decode(header.split(None, 1)[1]).decode("utf-8")
+            client_id = decoded.split(":", 1)[0]
+        except Exception:
+            return None
+    return oidc.get_client(client_id=client_id) if client_id else None
+
+
+@app.route("/.well-known/openid-configuration")
+@app.route("/api/oidc/.well-known/openid-configuration")
+def oidc_discovery():
+    """Advertise the provider's endpoints and supported capabilities."""
+    return jsonify(oidc.discovery_document()), 200
+
+
+@app.route("/api/oidc/jwks")
+def oidc_jwks():
+    """Public keys used to verify ID tokens and logout tokens."""
+    return jsonify(oidc.jwks_document()), 200
+
+
+@app.route("/api/oidc/authorize", methods=["GET"])
+@rate_limit(max_requests=30, window_seconds=60, key_prefix="oidc_authorize")
+def oidc_authorize():
+    """Start login: requires an active portal session, returns a code via redirect."""
+    client_id = str(request.args.get("client_id") or "").strip()
+    redirect_uri = str(request.args.get("redirect_uri") or "").strip()
+    state = request.args.get("state")
+    client = oidc.get_client(client_id=client_id)
+    if not client or not client["is_active"]:
+        return _oidc_error("invalid_client", "Unknown or disabled client")
+
+    # Never redirect to an unregistered URI.
+    if not oidc.validate_redirect_uri(client, redirect_uri):
+        return _oidc_error("invalid_request", "Invalid redirect_uri")
+    if request.args.get("response_type") != "code":
+        return _oidc_error("unsupported_response_type", "Only response_type=code is supported", redirect_uri=redirect_uri, state=state)
+
+    scope = str(request.args.get("scope") or "").strip()
+    scopes = set(scope.split())
+    allowed_scopes = set(client["scopes"].split())
+    if "openid" not in scopes or not scopes <= allowed_scopes:
+        return _oidc_error("invalid_scope", "Requested scopes are not allowed", redirect_uri=redirect_uri, state=state)
+
+    challenge = request.args.get("code_challenge")
+    challenge_method = request.args.get("code_challenge_method")
+    if client["require_pkce"] and not challenge:
+        return _oidc_error("invalid_request", "PKCE code_challenge is required", redirect_uri=redirect_uri, state=state)
+    if challenge and challenge_method != "S256":
+        return _oidc_error("invalid_request", "Only S256 PKCE is supported", redirect_uri=redirect_uri, state=state)
+
+    user = resolve_user_from_token(get_token_from_request())
+    if not user:
+        return jsonify({"error": "login_required", "error_description": "Sign in to the SSO portal first"}), 401
+
+    code = oidc.create_authorization_code(
+        user["uid"], client, redirect_uri, scope,
+        nonce=request.args.get("nonce"),
+        code_challenge=challenge, code_challenge_method=challenge_method,
+        device=parse_client_device(request), client_ip=get_client_ip(request),
+    )
+    params = {"code": code}
+    if state:
+        params["state"] = state
+    separator = "&" if "?" in redirect_uri else "?"
+    log_security_event("OIDC_AUTHORIZE_SUCCESS", uid=user["uid"],
+                       details=f"client_id={client_id}")
+    return redirect(f"{redirect_uri}{separator}{urlencode(params)}")
+
+
+@app.route("/api/oidc/token", methods=["POST"])
+@rate_limit(max_requests=20, window_seconds=60, key_prefix="oidc_token")
+def oidc_token():
+    """Exchange an authorization code or rotate a refresh token."""
+    data = _oidc_request_data()
+    client = _oidc_client_from_credentials(data)
+    if not client or not client["is_active"]:
+        return jsonify({"error": "invalid_client"}), 401
+    authenticated, error = oidc.authenticate_client(
+        client, data.get("client_secret"), request.headers.get("Authorization")
+    )
+    if not authenticated:
+        return jsonify({"error": error or "invalid_client"}), 401
+
+    device = parse_client_device(request)
+    grant_type = data.get("grant_type")
+    if grant_type == "authorization_code":
+        redirect_uri = str(data.get("redirect_uri") or "").strip()
+        if not oidc.validate_redirect_uri(client, redirect_uri):
+            return jsonify({"error": "invalid_grant", "error_description": "redirect_uri mismatch"}), 400
+        record, error = oidc.consume_authorization_code(
+            data.get("code"), client["client_id"], redirect_uri,
+            code_verifier=data.get("code_verifier"),
+        )
+        if error:
+            return jsonify({"error": error}), 400
+        tokens = oidc.issue_tokens(
+            record["uid"], client, record["scope"], nonce=record.get("nonce"),
+            device=device, client_ip=get_client_ip(request),
+            auth_time=int(datetime.now(timezone.utc).timestamp()),
+        )
+        return jsonify(tokens), 200
+
+    if grant_type == "refresh_token":
+        tokens, error = oidc.refresh_access_token(
+            data.get("refresh_token"), client, device=device, client_ip=get_client_ip(request)
+        )
+        if error:
+            return jsonify({"error": error}), 400
+        return jsonify(tokens), 200
+
+    return jsonify({"error": "unsupported_grant_type"}), 400
+
+
+@app.route("/api/oidc/userinfo", methods=["GET", "POST"])
+def oidc_userinfo():
+    """Return claims for a valid opaque access token."""
+    auth_header = request.headers.get("Authorization", "")
+    token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else request.args.get("access_token")
+    record = oidc.resolve_access_token(token)
+    if not record:
+        response = jsonify({"error": "invalid_token"})
+        response.headers["WWW-Authenticate"] = 'Bearer error="invalid_token"'
+        return response, 401
+    claims = oidc.userinfo_claims(record["uid"], record["scope"])
+    if not claims:
+        return jsonify({"error": "invalid_token"}), 401
+    return jsonify(claims), 200
+
+
+@app.route("/api/oidc/logout", methods=["GET", "POST"])
+def oidc_logout():
+    """End the portal session, revoke OIDC grants, notify client logout URIs."""
+    data = request.args if request.method == "GET" else (_oidc_request_data())
+    client = None
+    uid = None
+    id_token_hint = data.get("id_token_hint")
+    if id_token_hint:
+        try:
+            claims = oidc.decode_id_token(id_token_hint)
+            if claims.get("iss") != oidc._issuer():
+                raise ValueError("issuer mismatch")
+            uid = int(claims["sub"])
+            client = oidc.get_client(client_id=claims.get("aud"))
+        except Exception:
+            return jsonify({"error": "invalid_request", "error_description": "Invalid id_token_hint"}), 400
+    else:
+        user = resolve_user_from_token(get_token_from_request())
+        if user:
+            uid = user["uid"]
+        if data.get("client_id"):
+            client = oidc.get_client(client_id=str(data["client_id"]).strip())
+
+    if not uid:
+        return jsonify({"error": "login_required"}), 401
+
+    portal_token = get_token_from_request()
+    if portal_token:
+        try:
+            execute_query(
+                "UPDATE active_sessions SET is_active = FALSE, revoked_at = NOW() WHERE session_token = %s",
+                (portal_token,),
+            )
+        except Exception as e:
+            safe_print(f"[OIDC] Portal session revocation notice: {e}")
+    oidc.revoke_user_tokens(uid, client["client_id"] if client else None)
+    results = oidc.perform_backchannel_logout(uid, client["client_id"] if client else None)
+    session.pop("token", None)
+    log_security_event("OIDC_LOGOUT", uid=uid, details=f"clients_notified={len(results)}")
+
+    post_logout_uri = data.get("post_logout_redirect_uri")
+    if post_logout_uri and client and oidc.validate_post_logout_redirect_uri(client, post_logout_uri):
+        return redirect(post_logout_uri)
+    response = jsonify({"success": True, "message": "Logout successful", "backchannel": results})
+    response.set_cookie("token", "", expires=0)
+    return response, 200
+
+
+@app.route("/api/oidc/sessions", methods=["GET"])
+@require_auth
+def oidc_list_sessions():
+    """List active OIDC application sessions for the signed-in user."""
+    return jsonify(oidc.list_user_sessions(g.user["uid"])), 200
+
+
+@app.route("/api/admin/oidc/clients", methods=["GET"])
+@require_auth
+@require_admin
+def oidc_admin_list_clients():
+    return jsonify({"clients": oidc.list_clients()}), 200
+
+
+@app.route("/api/admin/oidc/clients", methods=["POST"])
+@require_auth
+@require_admin
+def oidc_admin_create_client():
+    client, secret_or_error = oidc.register_client(request.get_json(silent=True) or {})
+    if not client:
+        return jsonify({"success": False, "message": secret_or_error}), 400
+    return jsonify({"success": True, "client": client, "client_secret": secret_or_error}), 201
+
+
+@app.route("/api/admin/oidc/clients/<string:app_key>", methods=["PUT"])
+@require_auth
+@require_admin
+def oidc_admin_update_client(app_key):
+    client, error = oidc.update_client(app_key, request.get_json(silent=True) or {})
+    if not client:
+        return jsonify({"success": False, "message": error or "Client not found"}), 404
+    return jsonify({"success": True, "client": client}), 200
+
+
+@app.route("/api/admin/oidc/clients/<string:app_key>/secret", methods=["POST"])
+@require_auth
+@require_admin
+def oidc_admin_rotate_secret(app_key):
+    secret, error = oidc.rotate_client_secret(app_key)
+    if not secret:
+        return jsonify({"success": False, "message": error or "Client not found"}), 404
+    return jsonify({"success": True, "client_secret": secret}), 200
+
+
+@app.route("/api/admin/oidc/clients/<string:app_key>", methods=["DELETE"])
+@require_auth
+@require_admin
+def oidc_admin_delete_client(app_key):
+    if not oidc.delete_client(app_key):
+        return jsonify({"success": False, "message": "Client not found"}), 404
+    return jsonify({"success": True, "message": "Client deleted"}), 200
+
+
+# ==============================================================================
 # Role-Based Access Control (RBAC) & Enterprise Admin Endpoints
 # ==============================================================================
 
@@ -1331,6 +1593,7 @@ def init_app_database():
         init_admin_db()
         init_reset_db()
         drop_legacy_sso_tables()
+        oidc.init_oidc_db()
     except Exception as e:
         safe_print(f"Database init warning: {e}")
 

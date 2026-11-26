@@ -7,3 +7,5 @@ __pycache__/
 .env
 ca.pem
 .pytest_cache/
+/oidc_keys/
+/demo_client/.env

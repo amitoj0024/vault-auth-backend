@@ -92,6 +92,43 @@ The server will start on [http://127.0.0.1:5000](http://127.0.0.1:5000).
 
 ---
 
+## OpenID Connect Provider (SSO)
+
+VaultAuth SSO acts as an **OIDC Identity Provider**. Client applications sign in
+through the portal; VaultAuth issues an RS256-signed ID token plus opaque
+access/refresh tokens. Portal login remains password + OTP.
+
+### Setup
+```bash
+python generate_oidc_keys.py       # stable RS256 keys in oidc_keys/ (gitignored)
+python seed_oidc_clients.py        # demo clients; secrets written to demo_client/.env
+```
+
+### Endpoints
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `GET` | `/.well-known/openid-configuration` | Discovery metadata |
+| `GET` | `/api/oidc/jwks` | Public signing keys |
+| `GET` | `/api/oidc/authorize` | Requires a portal session; issues an authorization code |
+| `POST` | `/api/oidc/token` | Authorization-code exchange / refresh-token rotation |
+| `GET` | `/api/oidc/userinfo` | Claims for a valid access token |
+| `GET` | `/api/oidc/logout` | Portal logout + OIDC back-channel logout |
+| `GET` | `/api/oidc/sessions` | Active app sessions for the signed-in user |
+| `GET`/`POST` | `/api/admin/oidc/clients` | Admin client registry (secrets returned once) |
+
+Authorization-code flow requires PKCE (`S256`). Confidential clients may also
+authenticate with `client_secret_basic` or `client_secret_post`. All codes and
+tokens are stored only as SHA-256 hashes.
+
+### Demo relying party
+```bash
+python demo_client/app.py          # http://127.0.0.1:5100
+```
+Open the demo app, choose a client, sign in at the portal, and return to see
+verified ID-token claims and UserInfo data.
+
+---
+
 ## Testing
 Run the automated test suite with pytest:
 

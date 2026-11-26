@@ -108,6 +108,17 @@ VaultAuth SSO is an Identity and Access Management (IAM) prototype built on Pyth
   - `ADMIN_DIRECTORY_ACCESSED`
   - `ADMIN_ROLE_CHANGE`
 - Automatic redaction of sensitive credentials (passwords, tokens, OTPs) from logs.
+- OIDC events: `OIDC_CODE_ISSUED`, `OIDC_TOKENS_ISSUED`, `OIDC_REFRESH_REUSE_DETECTED`, `OIDC_LOGOUT`, `OIDC_BACKCHANNEL_LOGOUT_SENT`.
+
+### G. OpenID Connect Provider Security
+- **Authorization Code + PKCE:** Only `response_type=code`; S256 PKCE required by default; no implicit/hybrid flows.
+- **Redirect URI Allow-list:** Exact string comparison against registered URIs; errors are only redirected to validated URIs.
+- **Single-Use Codes:** 60-second lifetime, atomically consumed via `UPDATE ... RETURNING`.
+- **Hashed Secrets & Tokens:** Client secrets, authorization codes, access tokens and refresh tokens are stored as SHA-256 hashes; comparisons use `hmac.compare_digest`.
+- **Refresh Rotation & Reuse Detection:** Rotating invalidates the previous token; reuse of a rotated token revokes the whole client/user chain.
+- **RS256 ID Tokens:** Signed with a configured RSA key (`OIDC_JWT_*`), published via JWKS with a `kid`; clients verify signature, issuer and audience.
+- **Central Revocation:** Logout revokes the portal session, OIDC grants and app sessions, then sends back-channel logout JWTs to registered clients.
+- **Rate Limiting:** `/api/oidc/authorize` and `/api/oidc/token` are IP-rate-limited.
 
 ---
 
@@ -137,12 +148,25 @@ VaultAuth SSO is an Identity and Access Management (IAM) prototype built on Pyth
 | `PUT` | `/api/security/settings` | Update security & recovery settings |
 | `GET` | `/api/user/profile` | Authenticated user profile data |
 | `GET` | `/api/user/role` | Current user's assigned RBAC role |
+| `GET` | `/api/oidc/sessions` | Active OIDC application sessions |
+
+### OpenID Connect Endpoints
+| Method | Endpoint | Description | Rate Limit |
+|---|---|---|---|
+| `GET` | `/.well-known/openid-configuration` | Provider metadata | None |
+| `GET` | `/api/oidc/jwks` | ID token signing keys | None |
+| `GET` | `/api/oidc/authorize` | Authorization code (requires portal session) | 30 / min |
+| `POST` | `/api/oidc/token` | Code exchange and refresh rotation | 20 / min |
+| `GET` | `/api/oidc/userinfo` | User claims for an access token | None |
+| `GET` | `/api/oidc/logout` | Portal + back-channel logout | None |
 
 ### Enterprise Admin Endpoints (`@require_auth`, `@require_admin`)
 | Method | Endpoint | Description |
 |---|---|---|
 | `GET` | `/api/admin/users` | List all employee accounts with roles |
 | `PUT` | `/api/admin/users/<uid>/role` | Assign user role (`user` or `admin`) |
+| `GET`/`POST` | `/api/admin/oidc/clients` | List / register OIDC client applications |
+| `PUT`/`DELETE` | `/api/admin/oidc/clients/<app_key>` | Update / remove an OIDC client |
 
 ---
 
