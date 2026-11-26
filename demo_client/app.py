@@ -133,7 +133,8 @@ def callback(app_key):
 
     claims = _verify_id_token(tokens["id_token"], client_id)
     req = urllib.request.Request(
-        f"{USERINFO_URL}?access_token=" + urllib.parse.quote(tokens["access_token"]),
+        USERINFO_URL,
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
         method="GET",
     )
     with urllib.request.urlopen(req, timeout=10) as response:
