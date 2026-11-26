@@ -779,6 +779,85 @@ def revoke_user_tokens(uid, client_id=None):
         return False
 
 
+def revoke_app_session(uid, client_session_id):
+    """Revoke one OIDC app session (and its tokens) for its owner."""
+    try:
+        rows = _rows(execute_query(
+            """UPDATE app_sessions SET status = 'REVOKED', revoked_at = NOW()
+               WHERE uid = %s AND client_session_id = %s AND status = 'ACTIVE'
+               RETURNING id, session_token_hash, refresh_token_hash""",
+            (uid, client_session_id),
+        ))
+        if not rows:
+            return False
+        row = rows[0]
+        execute_query(
+            "UPDATE oidc_access_tokens SET revoked = TRUE WHERE token_hash = %s",
+            (row.get("session_token_hash"),),
+        )
+        if row.get("refresh_token_hash"):
+            execute_query(
+                "UPDATE oidc_refresh_tokens SET revoked = TRUE WHERE token_hash = %s",
+                (row.get("refresh_token_hash"),),
+            )
+        log_security_event("OIDC_APP_SESSION_REVOKED", uid=uid,
+                           details=f"client_session_id={client_session_id}")
+        return True
+    except Exception as e:
+        safe_print(f"[OIDC] App session revoke error: {e}")
+        return False
+
+
+def admin_client_overview():
+    """Client registry enriched with active app-session counts and users."""
+    clients = list_clients()
+    total_active_grants = 0
+    total_inactive_grants = 0
+    for client in clients:
+        rows = _rows(execute_query(
+            """SELECT s.uid, s.status, s.last_used_at, u.username, u.email, u.full_name
+               FROM app_sessions s LEFT JOIN users u ON u.uid = s.uid
+               WHERE s.app_key = %s ORDER BY s.last_used_at DESC""",
+            (client["app_key"],),
+        ))
+        active = [r for r in rows if r.get("status") == "ACTIVE"]
+        inactive = [r for r in rows if r.get("status") != "ACTIVE"]
+        total_active_grants += len(active)
+        total_inactive_grants += len(inactive)
+        client["active_sessions_count"] = len(active)
+        client["inactive_sessions_count"] = len(inactive)
+        grouped_users = {}
+        for r in rows:
+            uid = r.get("uid")
+            entry = grouped_users.setdefault(uid, {
+                "uid": uid,
+                "username": r.get("username"),
+                "email": r.get("email"),
+                "full_name": r.get("full_name") or r.get("username"),
+                "is_active": False,
+                "last_used_at": "",
+                "login_count": 0,
+            })
+            entry["login_count"] += 1
+            if r.get("status") == "ACTIVE":
+                entry["is_active"] = True
+            last_used = str(r.get("last_used_at") or "")
+            if last_used > entry["last_used_at"]:
+                entry["last_used_at"] = last_used
+        client["connected_users"] = list(grouped_users.values())
+    active_apps = sum(1 for c in clients if c.get("is_active"))
+    return {
+        "apps": clients,
+        "summary": {
+            "total_apps": len(clients),
+            "active_apps": active_apps,
+            "inactive_apps": len(clients) - active_apps,
+            "total_active_grants": total_active_grants,
+            "total_inactive_grants": total_inactive_grants,
+        },
+    }
+
+
 def list_user_sessions(uid):
     """List active OIDC app sessions for a user."""
     rows = _rows(execute_query(
@@ -786,7 +865,8 @@ def list_user_sessions(uid):
                   s.device_type, s.browser, s.os, s.ip_address, s.location,
                   s.created_at, s.expires_at, s.status, s.last_used_at
            FROM app_sessions s LEFT JOIN oidc_clients c ON c.app_key = s.app_key
-           WHERE s.uid = %s ORDER BY s.last_used_at DESC""",
+           WHERE s.uid = %s AND s.status = 'ACTIVE' AND s.expires_at > NOW()
+           ORDER BY s.last_used_at DESC""",
         (uid,),
     ))
     return [dict(r) for r in rows]

@@ -231,6 +231,26 @@ def test_pkce_wrong_verifier_rejected(client, oidc_client, fake_user):
     assert res.get_json()["error"] == "invalid_grant"
 
 
+def test_revoke_app_session_revokes_tokens(client, oidc_client, fake_user):
+    verifier = secrets.token_urlsafe(48)
+    code = _authorize(client, oidc_client, verifier)
+    tokens = _token_request(client, oidc_client, code, verifier).get_json()
+    sessions = client.get("/api/oidc/sessions", headers={
+        "Authorization": "Bearer portal-session-token"
+    }).get_json()
+    session_id = next(s["client_session_id"] for s in sessions
+                      if s["app_key"] == oidc_client[0]["app_key"])
+    response = client.delete(f"/api/oidc/sessions/{session_id}", headers={
+        "Authorization": "Bearer portal-session-token"
+    })
+    assert response.status_code == 200
+    assert response.get_json()["success"] is True
+    revoked = client.get("/api/oidc/userinfo", headers={
+        "Authorization": f"Bearer {tokens['access_token']}"
+    })
+    assert revoked.status_code == 401
+
+
 def test_userinfo_rejects_invalid_access_token(client):
     res = client.get("/api/oidc/userinfo", headers={"Authorization": "Bearer not-a-token"})
     assert res.status_code == 401

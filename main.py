@@ -1026,11 +1026,21 @@ def oidc_list_sessions():
     return jsonify(oidc.list_user_sessions(g.user["uid"])), 200
 
 
+@app.route("/api/oidc/sessions/<string:client_session_id>", methods=["DELETE"])
+@require_auth
+def oidc_revoke_session(client_session_id):
+    """Revoke one OIDC app session belonging to the signed-in user."""
+    success = oidc.revoke_app_session(g.user["uid"], client_session_id)
+    message = "Application session revoked" if success else "Session not found or already revoked"
+    return jsonify({"success": success, "message": message}), 200 if success else 404
+
+
 @app.route("/api/admin/oidc/clients", methods=["GET"])
 @require_auth
 @require_admin
 def oidc_admin_list_clients():
-    return jsonify({"clients": oidc.list_clients()}), 200
+    overview = oidc.admin_client_overview()
+    return jsonify({"clients": overview["apps"], "summary": overview["summary"]}), 200
 
 
 @app.route("/api/admin/oidc/clients", methods=["POST"])
