@@ -166,7 +166,31 @@ def test_verify_otp_rejects_masked_placeholder(monkeypatch):
     user, err = opperation.verify_otp("dave", "******")
     assert user is None
     assert err == "Invalid or expired OTP"
-    assert attempts_updates == [(1,)]
+    assert attempts_updates == [(1, 1)]
+
+
+def test_verify_otp_locks_out_on_fifth_attempt(monkeypatch):
+    """The attempt that reaches max_attempts must return the lockout message."""
+    monkeypatch.setattr(
+        opperation, "get_users", lambda ident: [{"uid": 5, "username": "dave", "email": "dave@example.com"}]
+    )
+    captured_updates = []
+
+    def mock_exec(query, params=None):
+        if "SELECT id, attempts" in query:
+            return [{"id": 1, "attempts": 4}]
+        if "UPDATE otps SET attempts" in query:
+            captured_updates.append((query, params))
+            return ()
+        return ()
+
+    monkeypatch.setattr(opperation, "execute_query", mock_exec)
+    user, err = opperation.verify_otp("dave", "999999", max_attempts=5)
+    assert user is None
+    assert "Maximum OTP attempts exceeded" in err
+    assert len(captured_updates) == 1
+    assert "used = TRUE" in captured_updates[0][0]
+    assert captured_updates[0][1] == (5, 1)
 
 
 def test_verify_otp_invalid_or_expired(monkeypatch):
@@ -211,7 +235,7 @@ def test_mailer_plunk_mocked_success(monkeypatch):
         def read(self):
             return b'{"success": true}'
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=10: MockHTTPResponse())
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=10, **kwargs: MockHTTPResponse())
 
     success, err = send_otp_email("recipient@example.com", "998877")
     assert success is True
@@ -226,7 +250,7 @@ def test_mailer_plunk_http_error(monkeypatch):
 
     monkeypatch.setenv("PLUNK_API_KEY", "sk_test_mock_plunk_key")
 
-    def mock_urlopen(req, timeout=10):
+    def mock_urlopen(req, timeout=10, **kwargs):
         fp = io.BytesIO(b'{"message": "Invalid API key"}')
         raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, fp)
 

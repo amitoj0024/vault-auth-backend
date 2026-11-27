@@ -7,8 +7,18 @@ import json
 import os
 from pathlib import Path
 import smtplib
+import ssl
 import urllib.error
 import urllib.request
+
+try:
+    import certifi
+except ImportError:  # pragma: no cover - dependency is declared in requirements.txt
+    certifi = None
+
+# Use certifi's CA bundle instead of the interpreter's default, which is often
+# absent/misconfigured on macOS Python builds.
+_SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where()) if certifi else None
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
@@ -125,7 +135,10 @@ def _send_via_plunk(plunk_key, to_email, subject, html_content, context_label):
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=10):
+        urlopen_kwargs = {"timeout": 10}
+        if _SSL_CONTEXT is not None:
+            urlopen_kwargs["context"] = _SSL_CONTEXT
+        with urllib.request.urlopen(req, **urlopen_kwargs):
             safe_print(f"[Plunk Success] {context_label} email dispatched")
             return True, None
     except urllib.error.HTTPError as e:

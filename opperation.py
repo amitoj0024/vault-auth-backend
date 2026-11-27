@@ -234,6 +234,7 @@ def verify_otp(identifier, otp_code, max_attempts=5):
     code = str(otp_code).strip()
     now = datetime.now()
     active_otp_id = None
+    attempts = 0
 
     # Brute-force protection: check if active OTP reached maximum failed attempts
     try:
@@ -243,7 +244,8 @@ def verify_otp(identifier, otp_code, max_attempts=5):
         )
         if isinstance(attempt_check, list) and len(attempt_check) > 0:
             active_otp_id = attempt_check[0].get("id")
-            if (attempt_check[0].get("attempts") or 0) >= max_attempts:
+            attempts = int(attempt_check[0].get("attempts") or 0)
+            if attempts >= max_attempts:
                 return None, "Maximum OTP attempts exceeded. Please request a new OTP."
     except Exception as e:
         safe_print(f"[OTP Attempt Check]: {e}")
@@ -267,12 +269,20 @@ def verify_otp(identifier, otp_code, max_attempts=5):
         res = execute_query(query, (uid, code_hash, now))
 
     if not isinstance(res, list) or len(res) == 0:
-        # Increment attempt counter only on the active OTP row
+        # Increment attempt counter only on the active OTP row, and invalidate
+        # the challenge on the attempt that reaches the configured maximum.
         try:
             if active_otp_id is not None:
+                new_attempts = int(attempts or 0) + 1
+                if new_attempts >= max_attempts:
+                    execute_query(
+                        "UPDATE otps SET attempts = %s, used = TRUE WHERE id = %s",
+                        (new_attempts, active_otp_id),
+                    )
+                    return None, "Maximum OTP attempts exceeded. Please request a new OTP."
                 execute_query(
-                    "UPDATE otps SET attempts = attempts + 1 WHERE id = %s",
-                    (active_otp_id,)
+                    "UPDATE otps SET attempts = %s WHERE id = %s",
+                    (new_attempts, active_otp_id),
                 )
         except Exception:
             pass
