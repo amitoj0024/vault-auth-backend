@@ -3,7 +3,6 @@
 from datetime import datetime, timedelta
 import hashlib
 import hmac
-import os
 import secrets
 
 from werkzeug.security import generate_password_hash
@@ -13,6 +12,7 @@ from api.admin import get_runtime_security_settings, record_audit_log
 from api.db import db_transaction
 from api.mailer import send_password_reset_email
 from api.security import log_security_event, validate_email, validate_reset_password
+from api.token import get_configured_secret
 from api.utils import safe_print
 
 OTP_EXPIRY_SECONDS = 300        # 5 minutes
@@ -35,11 +35,8 @@ def _get_reset_limits():
 
 
 def _get_hmac_secret():
-    return (
-        os.getenv("SECRET_KEY")
-        or os.getenv("TOKEN_SECRET")
-        or "vault-auth-dev-secret-key-change-in-production"
-    )
+    # Use the single validated signing secret rather than a hardcoded fallback.
+    return get_configured_secret()
 
 
 def hash_reset_otp(user_id, otp_code):

@@ -15,8 +15,32 @@ load_dotenv()
 _TOKEN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
 
 
+# Public placeholder values from the example env files must never be used as
+# real signing keys. Accepting them lets anyone forge signed session/reset
+# tokens when a deployment forgets to configure its secrets.
+_PLACEHOLDER_SECRETS = {
+    "default-secret-token",
+    "default-secret-key",
+    "vault-auth-secret-key-change-in-production",
+    "vault-auth-dev-secret-key-change-in-production",
+    "replace-with-strong-random-secret",
+    "replace-with-strong-token-secret",
+}
+
+
+def get_configured_secret():
+    """Return the configured signing secret, failing closed if it is missing or a placeholder."""
+    secret = (os.getenv("TOKEN_SECRET") or os.getenv("SECRET_KEY") or "").strip()
+    if not secret or secret.lower() in _PLACEHOLDER_SECRETS:
+        raise RuntimeError(
+            "TOKEN_SECRET/SECRET_KEY must be set to a strong, non-placeholder value; "
+            "refusing to run with an insecure signing secret."
+        )
+    return secret
+
+
 def _get_token_secret():
-    return os.getenv("TOKEN_SECRET") or os.getenv("SECRET_KEY") or "default-secret-token"
+    return get_configured_secret()
 
 
 def _sign_payload(payload_str):
