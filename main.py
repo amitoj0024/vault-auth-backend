@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 
 from opperation import get_users, register, auth_user, create_otp, verify_otp
-from api.token import generate_token, session_token, verify_token
+from api.token import generate_token, session_token, verify_token, get_configured_secret
 from api.utils import safe_print
 from api.auth_middleware import require_auth
 from api.security import (
@@ -86,7 +86,7 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent / ".env")
 load_dotenv()
 
 app = Flask(__name__)
-app.secret_key = os.getenv("SECRET_KEY") or os.getenv("TOKEN_SECRET", "vault-auth-secret-key-change-in-production")
+app.secret_key = get_configured_secret()
 app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024  # Enforce 1 MB request body limit
 
 cors_origins_env = os.getenv("CORS_ORIGINS", "")
@@ -777,27 +777,32 @@ def verify():
     if not verify_token(token):
         return jsonify({"valid": False, "message": "Invalid or expired token"}), 401
 
-    # Check if session has been revoked or expired in active_sessions
+    # A valid signature is not enough: the token must correspond to a live
+    # server-side session. Fail closed when the session is missing or the
+    # lookup fails, otherwise forged/nonexistent tokens are reported as valid.
     try:
         sess_rows = execute_query(
             "SELECT id, is_active, expires_at FROM active_sessions WHERE session_token = %s ORDER BY id DESC LIMIT 1",
             (token,)
         )
-        if isinstance(sess_rows, list) and len(sess_rows) > 0:
-            sess = sess_rows[0]
-            if sess.get("is_active") is False:
-                return jsonify({"valid": False, "message": "Session has been revoked or logged out"}), 401
-            exp_dt = sess.get("expires_at")
-            if isinstance(exp_dt, str):
-                try:
-                    exp_dt = datetime.fromisoformat(exp_dt)
-                except Exception:
-                    exp_dt = None
-            utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
-            if isinstance(exp_dt, datetime) and exp_dt <= utc_now:
-                return jsonify({"valid": False, "message": "Session has expired"}), 401
+        if not isinstance(sess_rows, list) or len(sess_rows) == 0:
+            return jsonify({"valid": False, "message": "No active session found for this token"}), 401
+
+        sess = sess_rows[0]
+        if sess.get("is_active") is False:
+            return jsonify({"valid": False, "message": "Session has been revoked or logged out"}), 401
+        exp_dt = sess.get("expires_at")
+        if isinstance(exp_dt, str):
+            try:
+                exp_dt = datetime.fromisoformat(exp_dt)
+            except Exception:
+                exp_dt = None
+        utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if isinstance(exp_dt, datetime) and exp_dt <= utc_now:
+            return jsonify({"valid": False, "message": "Session has expired"}), 401
     except Exception as e:
         safe_print(f"[Verify Session Check]: {e}")
+        return jsonify({"valid": False, "message": "Unable to validate session"}), 401
 
     return jsonify({"valid": True, "message": "Token is valid", "token": token}), 200
 
@@ -1665,9 +1670,23 @@ if not os.getenv("TESTING") and not app.config.get("TESTING"):
     init_app_database()
 
 
-if __name__ == "__main__":
-    debug_mode = os.getenv("SERVER_DEBUG", "False").lower() in ("true", "1", "yes")
-    host_addr = os.getenv("SERVER_HOST", "0.0.0.0") or "0.0.0.0"
+def get_server_run_config():
+    """Resolve standalone server settings, refusing an unsafe debugger setup."""
+    debug_mode = os.getenv("SERVER_DEBUG", "False").strip().lower() in ("true", "1", "yes")
+    host_addr = os.getenv("SERVER_HOST", "0.0.0.0").strip() or "0.0.0.0"
     port_env = os.getenv("SERVER_PORT", "5000")
     port_num = int(port_env) if port_env and port_env.isdigit() else 5000
+
+    # The Werkzeug debugger allows arbitrary code execution and must never be
+    # exposed on a non-loopback interface.
+    if debug_mode and host_addr not in ("127.0.0.1", "localhost", "::1"):
+        raise RuntimeError(
+            "Refusing to start with SERVER_DEBUG enabled on a public interface. "
+            "Use a loopback SERVER_HOST or disable SERVER_DEBUG."
+        )
+    return debug_mode, host_addr, port_num
+
+
+if __name__ == "__main__":
+    debug_mode, host_addr, port_num = get_server_run_config()
     app.run(debug=debug_mode, host=host_addr, port=port_num)

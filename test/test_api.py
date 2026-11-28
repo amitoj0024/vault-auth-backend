@@ -215,9 +215,16 @@ def test_swagger_ui_docs(client):
     assert "SwaggerUIBundle" in response.get_data(as_text=True)
 
 
-def test_verify_token_success(client):
+def test_verify_token_success(client, monkeypatch):
+    from datetime import datetime, timedelta, timezone
     from api.token import session_token
     token = session_token("testmd5hash")
+    active_session = {
+        "id": 1,
+        "is_active": True,
+        "expires_at": datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1),
+    }
+    monkeypatch.setattr("main.execute_query", lambda *a, **k: [active_session])
 
     # Via Authorization Header
     res = client.get("/api/verify", headers={"Authorization": f"Bearer {token}"})
