@@ -161,7 +161,19 @@ def username(id):
         return jsonify({"message": f"Error: {e}"}), 500
 
 
-def _build_otp_challenge_response(identifier, intro_text, allow_delivery_recovery=False):
+REMEMBER_ME_SECONDS = int(os.getenv("REMEMBER_ME_SECONDS", "2592000") or 2592000)
+
+
+def _session_lifetime(remember=False):
+    """Session lifetime in seconds; 'remember me' extends the normal timeout."""
+    runtime_cfg = {} if app.config.get("TESTING") else get_runtime_security_settings()
+    base = runtime_cfg.get("session_timeout") or int(os.getenv("TOKEN_EXPIRATION", "3600") or 3600)
+    if remember:
+        return max(int(base), REMEMBER_ME_SECONDS)
+    return int(base)
+
+
+def _build_otp_challenge_response(identifier, intro_text, allow_delivery_recovery=False, remember=False):
     """Generate an OTP challenge and build a standardized JSON response tuple."""
     if app.config.get("TESTING"):
         otp_exp = 300
@@ -191,6 +203,7 @@ def _build_otp_challenge_response(identifier, intro_text, allow_delivery_recover
             "identifier": identifier,
             "email_masked": masked,
             "email_sent": False,
+            "remember": bool(remember),
             "expires_in": otp_exp,
             "cooldown": 0,
             "message": f"Account created, but verification email could not be sent: {err_detail}. Please click Resend code to try again.",
@@ -205,6 +218,7 @@ def _build_otp_challenge_response(identifier, intro_text, allow_delivery_recover
         "identifier": target_email,
         "email_masked": masked,
         "email_sent": True,
+        "remember": bool(remember),
         "expires_in": (otp_info or {}).get("expires_in", otp_exp),
         "cooldown": (otp_info or {}).get("cooldown", 60),
         "message": f"{intro_text} {masked}.",
@@ -346,8 +360,8 @@ def login():
                 uid = 0
                 user = login_identifier
 
-        runtime_cfg = {} if app.config.get("TESTING") else get_runtime_security_settings()
-        timeout_seconds = runtime_cfg.get("session_timeout") or int(os.getenv("TOKEN_EXPIRATION", "3600") or 3600)
+        remember = bool(data.get("remember"))
+        timeout_seconds = _session_lifetime(remember)
 
         # A session is only created after password AND OTP (FR-05 / FR-08).
         # OTP is mandatory in production; TESTING keeps the direct-password
@@ -361,6 +375,7 @@ def login():
                 email_val or user or login_identifier,
                 "Two-factor verification required. Code sent to",
                 allow_delivery_recovery=False,
+                remember=remember,
             )
 
         token_res = generate_token({"username": user, "uid": uid, "role": role_val})
@@ -690,8 +705,7 @@ def verify_otp_endpoint():
         uid = user.get("uid") or 0
         username = user.get("username") or identifier
         role_val = user.get("role") or (get_user_role(uid) if uid else "user") or "user"
-        runtime_cfg = {} if app.config.get("TESTING") else get_runtime_security_settings()
-        timeout_seconds = runtime_cfg.get("session_timeout") or int(os.getenv("TOKEN_EXPIRATION", "3600") or 3600)
+        timeout_seconds = _session_lifetime(bool(data.get("remember")))
 
         token_res = generate_token({"username": username, "uid": uid, "role": role_val})
         raw_token = token_res[0] if isinstance(token_res, tuple) else token_res
@@ -1080,6 +1094,37 @@ def oidc_admin_delete_client(app_key):
     if not oidc.delete_client(app_key):
         return jsonify({"success": False, "message": "Client not found"}), 404
     return jsonify({"success": True, "message": "Client deleted"}), 200
+
+
+@app.route(
+    "/api/admin/oidc/clients/<string:app_key>/users/<int:uid>/revoke",
+    methods=["POST"],
+)
+@require_auth
+@require_admin
+def oidc_admin_revoke_user_app_sessions(app_key, uid):
+    """Revoke one user's sessions for an app without disabling the app globally."""
+    revoked = oidc.admin_revoke_user_app_sessions(app_key, uid)
+    if revoked < 0:
+        return jsonify({"success": False, "message": "Could not revoke application sessions"}), 500
+    if revoked == 0:
+        return jsonify({
+            "success": True,
+            "message": "No active sessions found for this user and application",
+            "revoked": 0,
+        }), 200
+    record_audit_log(
+        "ADMIN_OIDC_APP_SESSIONS_REVOKED",
+        actor_uid=g.user["uid"],
+        actor_username=g.user.get("username"),
+        ip_address=request.remote_addr,
+        details=f"app_key={app_key} uid={uid} revoked={revoked}",
+    )
+    return jsonify({
+        "success": True,
+        "message": f"Revoked {revoked} application session(s)",
+        "revoked": revoked,
+    }), 200
 
 
 # ==============================================================================

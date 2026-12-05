@@ -255,3 +255,30 @@ def test_userinfo_rejects_invalid_access_token(client):
     res = client.get("/api/oidc/userinfo", headers={"Authorization": "Bearer not-a-token"})
     assert res.status_code == 401
     assert res.get_json()["error"] == "invalid_token"
+
+
+def test_admin_revoke_user_app_sessions_scopes_to_user_and_app(monkeypatch):
+    """Per-user revoke must not flip the client's global is_active flag."""
+    queries = []
+
+    def fake_query(sql, params=None):
+        queries.append((" ".join(sql.split()), params))
+        if "SELECT client_id FROM oidc_clients" in sql:
+            return [{"client_id": "client-1"}]
+        if "UPDATE app_sessions" in sql:
+            return [{"client_session_id": "sess-1"}]
+        return []
+
+    monkeypatch.setattr(oidc, "execute_query", fake_query)
+    monkeypatch.setattr(oidc, "log_security_event", lambda *args, **kwargs: None)
+
+    assert oidc.admin_revoke_user_app_sessions("app-1", 42) == 1
+    assert not any("is_active" in sql for sql, _ in queries)
+    assert any(
+        "UPDATE app_sessions" in sql and params == (42, "app-1")
+        for sql, params in queries
+    )
+    assert any(
+        "oidc_access_tokens" in sql and params == (42, "client-1")
+        for sql, params in queries
+    )

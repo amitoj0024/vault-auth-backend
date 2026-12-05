@@ -858,6 +858,42 @@ def admin_client_overview():
     }
 
 
+def admin_revoke_user_app_sessions(app_key, uid):
+    """Admin: revoke all OIDC app sessions and tokens for one user on one app.
+
+    Returns the number of revoked sessions, or -1 on error. The client's global
+    is_active flag is deliberately left untouched.
+    """
+    try:
+        client_rows = _rows(execute_query(
+            "SELECT client_id FROM oidc_clients WHERE app_key = %s", (app_key,)
+        ))
+        client_id = client_rows[0].get("client_id") if client_rows else None
+        if client_id:
+            for table in ("oidc_access_tokens", "oidc_refresh_tokens"):
+                execute_query(
+                    f"UPDATE {table} SET revoked = TRUE WHERE uid = %s AND client_id = %s",
+                    (uid, client_id),
+                )
+        rows = _rows(execute_query(
+            """UPDATE app_sessions SET status = 'REVOKED', revoked_at = NOW()
+               WHERE uid = %s AND app_key = %s AND status = 'ACTIVE'
+               RETURNING client_session_id""",
+            (uid, app_key),
+        ))
+        for row in rows:
+            log_security_event(
+                "OIDC_APP_SESSION_REVOKED",
+                uid=uid,
+                details=f"app_key={app_key} (admin revoke) "
+                        f"client_session_id={row.get('client_session_id')}",
+            )
+        return len(rows)
+    except Exception as e:
+        safe_print(f"[OIDC] Admin app-session revoke error: {e}")
+        return -1
+
+
 def list_user_sessions(uid):
     """List active OIDC app sessions for a user."""
     rows = _rows(execute_query(
